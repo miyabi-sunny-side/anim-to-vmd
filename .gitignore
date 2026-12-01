@@ -1,0 +1,6 @@
+/target/
+*.unitypackage
+*.anim
+*.vmd
+*.zip
+.DS_Store
