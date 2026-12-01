@@ -68,7 +68,7 @@ pub fn muscle_limit_spec(key: &str) -> (f64, f64, f64) {
         "Foot Twist In-Out" => (0.0, 30.0, 30.0),
         "Finger.1 Stretched" => (-30.0, 50.0, 50.0),
         "Finger.2 Stretched" | "Finger.3 Stretched" => (-45.0, 45.0, 45.0),
-        "Thumb.Spread" => (0.0, 25.0, 25.0),
+        "Thumb.Spread" => (0.0, 35.0, 38.0),
         "Thumb.2 Stretched" | "Thumb.3 Stretched" => (-15.0, 25.0, 20.0),
         _ => (0.0, 45.0, 45.0),
     }
@@ -415,16 +415,18 @@ fn decode_fingers(
             "Finger.3 Stretched",
             gm(&format!("{side}Hand.{fg_name}.3 Stretched")),
         );
-        let spread_key = match fg_name {
-            "Middle" => "Middle.Spread",
-            "Ring" => "Ring.Spread",
-            "Little" => "Little.Spread",
-            _ => "Index.Spread",
+        let (spread_key, spread_sign) = match fg_name {
+            "Middle" => ("Middle.Spread", -1.0),
+            "Ring" => ("Ring.Spread", 1.0),
+            "Little" => ("Little.Spread", 1.0),
+            _ => ("Index.Spread", -1.0),
         };
-        // MCP collateral ligaments restrict lateral abduction when curled into a fist.
+        // MCP collateral ligaments restrict lateral abduction when curled into a fist, and
+        // parallel-rest PMX fingers already sit nearly touching so negative (adduction) spread
+        // is gently bounded to keep fingers neat without scissoring across neighbors.
         let flex_ratio = (-curl1 / 80.0).clamp(0.0, 1.0);
-        let spread = muscle_to_deg(spread_key, gm(&format!("{side}Hand.{fg_name}.Spread")))
-            * (1.0 - 0.75 * flex_ratio);
+        let spread_m = gm(&format!("{side}Hand.{fg_name}.Spread")).clamp(-0.15, 1.0);
+        let spread = spread_sign * muscle_to_deg(spread_key, spread_m) * (1.0 - 0.75 * flex_ratio);
         let seg1 = (hand_canon * Quat::from_swing_twist_xyz(0.0, spread * DEG, sgn * curl1 * DEG))
             .normalize();
         let seg2 = (seg1 * Quat::from_swing_twist_xyz(0.0, 0.0, sgn * curl2 * DEG)).normalize();
@@ -435,13 +437,15 @@ fn decode_fingers(
     }
 
     // Unity's canonical T-pose thumb points ~45 deg forward, whereas standard MMD PMX rigs
-    // model the resting thumb ~15 deg further inward and rolled ~95 deg around its length axis.
-    // Conjugating thumb flex/spread by this anatomical thumb frame aligns both open-palm flatness
-    // and closed-fist inward wrap across left and right hands symmetrically.
+    // model the resting thumb ~20 deg further inward with natural palmar elevation. Separating
+    // the CMC abduction axis (168 deg roll: swings Thumb.Spread radially outward while keeping
+    // natural palmar lift on open hands) from the MCP/IP flexion axis (110 deg roll: curls
+    // Thumb.1/2/3 cleanly inward across the fingers in a fist) keeps both open-hand silhouettes
+    // and closed fists natural and mirror-symmetric across left and right hands.
     let thumb_prox_bend = muscle_to_deg(
         "Thumb.1 Stretched",
         gm(&format!("{side}Hand.Thumb.1 Stretched")),
-    ) + 15.0;
+    ) + 20.0;
     let thumb_prox_spread = muscle_to_deg("Thumb.Spread", gm(&format!("{side}Hand.Thumb.Spread")));
     let thumb_mid_bend = muscle_to_deg(
         "Thumb.2 Stretched",
@@ -451,18 +455,20 @@ fn decode_fingers(
         "Thumb.3 Stretched",
         gm(&format!("{side}Hand.Thumb.3 Stretched")),
     );
-    let thumb_frame = (Quat::from_axis_angle(Vec3::Y, -30.0 * DEG)
-        * Quat::from_axis_angle(Vec3::Z, -sgn * 20.0 * DEG)
-        * Quat::from_axis_angle(Vec3::X, sgn * 95.0 * DEG))
+    let thumb_base = (Quat::from_axis_angle(Vec3::Y, -30.0 * DEG)
+        * Quat::from_axis_angle(Vec3::Z, -sgn * 20.0 * DEG))
     .normalize();
-    let thumb_inv = thumb_frame.conjugate();
-    let thumb_local = |ry_deg: f64, rz_deg: f64| -> Quat {
-        let loc = Quat::from_swing_twist_xyz(0.0, ry_deg * DEG, sgn * rz_deg * DEG);
-        (thumb_frame * loc * thumb_inv).normalize()
-    };
-    let th1 = (hand_canon * thumb_local(thumb_prox_spread, thumb_prox_bend)).normalize();
-    let th2 = (th1 * thumb_local(0.0, thumb_mid_bend)).normalize();
-    let th3 = (th2 * thumb_local(0.0, thumb_tip_bend)).normalize();
+    let spread_frame = (thumb_base * Quat::from_axis_angle(Vec3::X, sgn * 168.0 * DEG)).normalize();
+    let flex_frame = (thumb_base * Quat::from_axis_angle(Vec3::X, sgn * 110.0 * DEG)).normalize();
+    let spread_axis = spread_frame.rotate_vec(Vec3::Y);
+    let flex_axis = flex_frame.rotate_vec(Vec3::Z);
+    let q_spread = Quat::from_axis_angle(spread_axis, thumb_prox_spread * DEG);
+    let q_f1 = Quat::from_axis_angle(flex_axis, sgn * thumb_prox_bend * DEG);
+    let q_f2 = Quat::from_axis_angle(flex_axis, sgn * thumb_mid_bend * DEG);
+    let q_f3 = Quat::from_axis_angle(flex_axis, sgn * thumb_tip_bend * DEG);
+    let th1 = (hand_canon * q_spread * q_f1).normalize();
+    let th2 = (th1 * q_f2).normalize();
+    let th3 = (th2 * q_f3).normalize();
     world_rot.insert(spec.thumb[0], (th1 * inv_rest).normalize());
     world_rot.insert(spec.thumb[1], (th2 * inv_rest).normalize());
     world_rot.insert(spec.thumb[2], (th3 * inv_rest).normalize());
@@ -917,9 +923,11 @@ mod tests {
             ("LeftHand.Index.1 Stretched", 0.70),
             ("LeftHand.Index.2 Stretched", 0.78),
             ("LeftHand.Index.3 Stretched", 1.25),
+            ("LeftHand.Index.Spread", -0.90),
             ("LeftHand.Ring.1 Stretched", 0.80),
             ("LeftHand.Ring.2 Stretched", 0.55),
             ("LeftHand.Ring.3 Stretched", 1.25),
+            ("LeftHand.Ring.Spread", -0.32),
             ("LeftHand.Thumb.1 Stretched", -1.15),
             ("LeftHand.Thumb.Spread", 0.80),
             ("LeftHand.Thumb.2 Stretched", 0.15),
@@ -941,6 +949,14 @@ mod tests {
             "overshot Finger.3=+1.25 should clamp to straight, got {tip_rel_angle:.2} deg bend"
         );
 
+        // Closed-finger Spread (-0.90) must keep index neatly parallel, never splaying toward thumb.
+        let idx_prox_dir = fr.world_rot[&HumanBone::LeftIndexProximal].rotate_vec(out);
+        assert!(
+            idx_prox_dir.dot(thumb_side) <= 0.02,
+            "closed Index.Spread=-0.90 must not splay toward thumb, got thumb_side={:.3}",
+            idx_prox_dir.dot(thumb_side)
+        );
+
         // Open-hand index middle phalanx should lie flat (< 15 deg toward palm), not cup upward.
         let idx_mid_dir = idx_mid.rotate_vec(out);
         let idx_mid_palm_deg = idx_mid_dir.dot(palm).clamp(-1.0, 1.0).asin().to_degrees();
@@ -956,18 +972,18 @@ mod tests {
         let th_dist_dir = fr.world_rot[&HumanBone::LeftThumbDistal].rotate_vec(rest_thumb_dist);
 
         assert!(
-            th_prox_dir.dot(palm) < 0.25,
-            "open thumb proximal must lie near palm plane, got palm={:.3}",
+            th_prox_dir.dot(palm) > 0.05 && th_prox_dir.dot(palm) < 0.40,
+            "open thumb proximal must keep gentle natural palmar lift, got palm={:.3}",
             th_prox_dir.dot(palm)
         );
         assert!(
-            th_dist_dir.dot(out) > 0.65,
+            th_dist_dir.dot(out) > 0.55,
             "open thumb distal must extend outward rather than hooking back, got out={:.3}",
             th_dist_dir.dot(out)
         );
         assert!(
-            th_dist_dir.dot(thumb_side) < 0.60,
-            "open thumb tip must not hyperextend backward, got thumb_side={:.3}",
+            th_dist_dir.dot(thumb_side) > 0.60 && th_dist_dir.dot(thumb_side) < 0.88,
+            "open thumb with Spread=+0.80 must abduct cleanly away from index without hyperextending, got thumb_side={:.3}",
             th_dist_dir.dot(thumb_side)
         );
     }
