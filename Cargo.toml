@@ -1,6 +1,6 @@
 [package]
 name = "anim-to-vmd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Convert Unity Humanoid .anim / .unitypackage motion clips into MMD .vmd files"
