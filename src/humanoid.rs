@@ -52,7 +52,10 @@ pub fn muscle_limit_spec(key: &str) -> (f64, f64, f64) {
         | "UpperChest Left-Right"
         | "UpperChest Twist Left-Right"
         | "Finger.Spread"
+        | "Index.Spread"
+        | "Little.Spread"
         | "Thumb.1 Stretched" => (0.0, 20.0, 20.0),
+        "Middle.Spread" | "Ring.Spread" => (0.0, 7.5, 7.5),
         "Shoulder Down-Up" => (0.0, 15.0, 30.0),
         "Shoulder Front-Back" => (0.0, 15.0, 15.0),
         "Arm Down-Up" | "Arm Front-Back" => (-20.0, 80.0, 80.0),
@@ -63,10 +66,10 @@ pub fn muscle_limit_spec(key: &str) -> (f64, f64, f64) {
         "Upper Leg In-Out" | "Upper Leg Twist In-Out" => (0.0, 60.0, 60.0),
         "Foot Up-Down" | "Toes Up-Down" => (0.0, 50.0, 50.0),
         "Foot Twist In-Out" => (0.0, 30.0, 30.0),
-        "Finger.1 Stretched" => (-40.0, 50.0, 50.0),
+        "Finger.1 Stretched" => (-30.0, 50.0, 50.0),
         "Finger.2 Stretched" | "Finger.3 Stretched" => (-45.0, 45.0, 45.0),
         "Thumb.Spread" => (0.0, 25.0, 25.0),
-        "Thumb.2 Stretched" | "Thumb.3 Stretched" => (-2.5, 37.5, 37.5),
+        "Thumb.2 Stretched" | "Thumb.3 Stretched" => (-15.0, 25.0, 20.0),
         _ => (0.0, 45.0, 45.0),
     }
 }
@@ -393,24 +396,35 @@ fn decode_fingers(
     inv_rest: Quat,
     world_rot: &mut BTreeMap<HumanBone, Quat>,
 ) {
-    let g = |k: &str| clip.eval(k, t);
+    // Clamp normalized finger/thumb muscle curves to [-1, +1] so source-rig calibration
+    // overshoots cannot hyperextend distal phalanges or over-curl past 180 degrees.
+    let gm = |k: &str| clip.eval(k, t).clamp(-1.0, 1.0);
     let side = spec.prefix;
     let sgn = spec.sign;
 
     for (fg_name, bones) in spec.fingers {
         let curl1 = muscle_to_deg(
             "Finger.1 Stretched",
-            g(&format!("{side}Hand.{fg_name}.1 Stretched")),
+            gm(&format!("{side}Hand.{fg_name}.1 Stretched")),
         );
         let curl2 = muscle_to_deg(
             "Finger.2 Stretched",
-            g(&format!("{side}Hand.{fg_name}.2 Stretched")),
+            gm(&format!("{side}Hand.{fg_name}.2 Stretched")),
         );
         let curl3 = muscle_to_deg(
             "Finger.3 Stretched",
-            g(&format!("{side}Hand.{fg_name}.3 Stretched")),
+            gm(&format!("{side}Hand.{fg_name}.3 Stretched")),
         );
-        let spread = muscle_to_deg("Finger.Spread", g(&format!("{side}Hand.{fg_name}.Spread")));
+        let spread_key = match fg_name {
+            "Middle" => "Middle.Spread",
+            "Ring" => "Ring.Spread",
+            "Little" => "Little.Spread",
+            _ => "Index.Spread",
+        };
+        // MCP collateral ligaments restrict lateral abduction when curled into a fist.
+        let flex_ratio = (-curl1 / 80.0).clamp(0.0, 1.0);
+        let spread = muscle_to_deg(spread_key, gm(&format!("{side}Hand.{fg_name}.Spread")))
+            * (1.0 - 0.75 * flex_ratio);
         let seg1 = (hand_canon * Quat::from_swing_twist_xyz(0.0, spread * DEG, sgn * curl1 * DEG))
             .normalize();
         let seg2 = (seg1 * Quat::from_swing_twist_xyz(0.0, 0.0, sgn * curl2 * DEG)).normalize();
@@ -420,24 +434,35 @@ fn decode_fingers(
         world_rot.insert(bones[2], (seg3 * inv_rest).normalize());
     }
 
+    // Unity's canonical T-pose thumb points ~45 deg forward, whereas standard MMD PMX rigs
+    // model the resting thumb ~15 deg further inward and rolled ~95 deg around its length axis.
+    // Conjugating thumb flex/spread by this anatomical thumb frame aligns both open-palm flatness
+    // and closed-fist inward wrap across left and right hands symmetrically.
     let thumb_prox_bend = muscle_to_deg(
         "Thumb.1 Stretched",
-        g(&format!("{side}Hand.Thumb.1 Stretched")),
-    );
-    let thumb_prox_spread = muscle_to_deg("Thumb.Spread", g(&format!("{side}Hand.Thumb.Spread")));
+        gm(&format!("{side}Hand.Thumb.1 Stretched")),
+    ) + 15.0;
+    let thumb_prox_spread = muscle_to_deg("Thumb.Spread", gm(&format!("{side}Hand.Thumb.Spread")));
     let thumb_mid_bend = muscle_to_deg(
         "Thumb.2 Stretched",
-        g(&format!("{side}Hand.Thumb.2 Stretched")),
+        gm(&format!("{side}Hand.Thumb.2 Stretched")),
     );
     let thumb_tip_bend = muscle_to_deg(
         "Thumb.3 Stretched",
-        g(&format!("{side}Hand.Thumb.3 Stretched")),
+        gm(&format!("{side}Hand.Thumb.3 Stretched")),
     );
-    let th1 = (hand_canon
-        * Quat::from_swing_twist_xyz(0.0, (-thumb_prox_spread) * DEG, sgn * thumb_prox_bend * DEG))
+    let thumb_frame = (Quat::from_axis_angle(Vec3::Y, -30.0 * DEG)
+        * Quat::from_axis_angle(Vec3::Z, -sgn * 20.0 * DEG)
+        * Quat::from_axis_angle(Vec3::X, sgn * 95.0 * DEG))
     .normalize();
-    let th2 = (th1 * Quat::from_swing_twist_xyz(0.0, (-thumb_mid_bend) * DEG, 0.0)).normalize();
-    let th3 = (th2 * Quat::from_swing_twist_xyz(0.0, (-thumb_tip_bend) * DEG, 0.0)).normalize();
+    let thumb_inv = thumb_frame.conjugate();
+    let thumb_local = |ry_deg: f64, rz_deg: f64| -> Quat {
+        let loc = Quat::from_swing_twist_xyz(0.0, ry_deg * DEG, sgn * rz_deg * DEG);
+        (thumb_frame * loc * thumb_inv).normalize()
+    };
+    let th1 = (hand_canon * thumb_local(thumb_prox_spread, thumb_prox_bend)).normalize();
+    let th2 = (th1 * thumb_local(0.0, thumb_mid_bend)).normalize();
+    let th3 = (th2 * thumb_local(0.0, thumb_tip_bend)).normalize();
     world_rot.insert(spec.thumb[0], (th1 * inv_rest).normalize());
     world_rot.insert(spec.thumb[1], (th2 * inv_rest).normalize());
     world_rot.insert(spec.thumb[2], (th3 * inv_rest).normalize());
@@ -860,6 +885,207 @@ mod tests {
                 q.angle_deg(Quat::IDENTITY) < 1e-9,
                 "expected identity T-pose for {bone:?}, got {:.4} deg",
                 q.angle_deg(Quat::IDENTITY)
+            );
+        }
+    }
+
+    fn hand_clip(muscles: &[(&str, f64)]) -> UnityAnimClip {
+        let mut curves = BTreeMap::from([
+            ("RootQ.w".into(), const_curve("RootQ.w", 1.0)),
+            ("LeftHandQ.z".into(), const_curve("LeftHandQ.z", 1.0)),
+            ("LeftHandQ.w".into(), const_curve("LeftHandQ.w", 0.0)),
+            ("RightHandQ.w".into(), const_curve("RightHandQ.w", 1.0)),
+        ]);
+        for &(k, v) in muscles {
+            curves.insert(k.to_owned(), const_curve(k, v));
+        }
+        UnityAnimClip {
+            name: "HandTest".into(),
+            source_path: "hand_test.anim".into(),
+            sample_rate: 60.0,
+            start_time: 0.0,
+            stop_time: 1.0,
+            loop_time: false,
+            total_keyframes: curves.len(),
+            curves,
+        }
+    }
+
+    #[test]
+    fn open_hand_fingers_and_thumb_stay_flat_without_hyperextension() {
+        let clip = hand_clip(&[
+            ("LeftHand.Index.1 Stretched", 0.70),
+            ("LeftHand.Index.2 Stretched", 0.78),
+            ("LeftHand.Index.3 Stretched", 1.25),
+            ("LeftHand.Ring.1 Stretched", 0.80),
+            ("LeftHand.Ring.2 Stretched", 0.55),
+            ("LeftHand.Ring.3 Stretched", 1.25),
+            ("LeftHand.Thumb.1 Stretched", -1.15),
+            ("LeftHand.Thumb.Spread", 0.80),
+            ("LeftHand.Thumb.2 Stretched", 0.15),
+            ("LeftHand.Thumb.3 Stretched", 0.90),
+        ]);
+        let fr = decode_humanoid_frame(&clip, 0.0);
+
+        // Unity LH Left hand rest axes: out=-X, palm=-Y, thumb=+Z.
+        let out = Vec3::new(-1.0, 0.0, 0.0);
+        let palm = Vec3::new(0.0, -1.0, 0.0);
+        let thumb_side = Vec3::Z;
+
+        // Distal phalanx must not hyperextend backward beyond straight relative to intermediate.
+        let idx_mid = fr.world_rot[&HumanBone::LeftIndexIntermediate];
+        let idx_tip = fr.world_rot[&HumanBone::LeftIndexDistal];
+        let tip_rel_angle = idx_mid.angle_deg(idx_tip);
+        assert!(
+            tip_rel_angle < 1.0,
+            "overshot Finger.3=+1.25 should clamp to straight, got {tip_rel_angle:.2} deg bend"
+        );
+
+        // Open-hand index middle phalanx should lie flat (< 15 deg toward palm), not cup upward.
+        let idx_mid_dir = idx_mid.rotate_vec(out);
+        let idx_mid_palm_deg = idx_mid_dir.dot(palm).clamp(-1.0, 1.0).asin().to_degrees();
+        assert!(
+            idx_mid_palm_deg < 15.0 && idx_mid_palm_deg > -10.0,
+            "open index middle phalanx should lie flat, got {idx_mid_palm_deg:.2} deg palmward"
+        );
+
+        // Standard anatomical PMX/MMD thumb rest direction in Unity Left T-pose.
+        let rest_thumb_prox = Vec3::new(-0.760, -0.437, 0.482).normalize();
+        let rest_thumb_dist = Vec3::new(-0.879, -0.352, 0.320).normalize();
+        let th_prox_dir = fr.world_rot[&HumanBone::LeftThumbProximal].rotate_vec(rest_thumb_prox);
+        let th_dist_dir = fr.world_rot[&HumanBone::LeftThumbDistal].rotate_vec(rest_thumb_dist);
+
+        assert!(
+            th_prox_dir.dot(palm) < 0.25,
+            "open thumb proximal must lie near palm plane, got palm={:.3}",
+            th_prox_dir.dot(palm)
+        );
+        assert!(
+            th_dist_dir.dot(out) > 0.65,
+            "open thumb distal must extend outward rather than hooking back, got out={:.3}",
+            th_dist_dir.dot(out)
+        );
+        assert!(
+            th_dist_dir.dot(thumb_side) < 0.60,
+            "open thumb tip must not hyperextend backward, got thumb_side={:.3}",
+            th_dist_dir.dot(thumb_side)
+        );
+    }
+
+    #[test]
+    fn closed_fist_thumb_wraps_inward_and_fingers_stay_within_anatomical_limits() {
+        let clip = hand_clip(&[
+            ("LeftHand.Index.1 Stretched", -0.85),
+            ("LeftHand.Index.2 Stretched", -1.55),
+            ("LeftHand.Index.3 Stretched", 0.35),
+            ("LeftHand.Ring.1 Stretched", -1.00),
+            ("LeftHand.Ring.2 Stretched", -1.45),
+            ("LeftHand.Ring.3 Stretched", 0.40),
+            ("LeftHand.Ring.Spread", -3.90),
+            ("LeftHand.Thumb.1 Stretched", -1.12),
+            ("LeftHand.Thumb.Spread", -0.66),
+            ("LeftHand.Thumb.2 Stretched", -0.37),
+            ("LeftHand.Thumb.3 Stretched", -1.50),
+        ]);
+        let fr = decode_humanoid_frame(&clip, 0.0);
+
+        let out = Vec3::new(-1.0, 0.0, 0.0);
+        let palm = Vec3::new(0.0, -1.0, 0.0);
+        let thumb_side = Vec3::Z;
+
+        // Overshot Finger.2=-1.55 must clamp at 90 deg local bend, never over-curling past 180 deg.
+        let idx1 = fr.world_rot[&HumanBone::LeftIndexProximal];
+        let idx2 = fr.world_rot[&HumanBone::LeftIndexIntermediate];
+        assert!(
+            idx1.angle_deg(idx2) <= 91.0,
+            "Finger.2 local bend must clamp <= 90 deg, got {:.2} deg",
+            idx1.angle_deg(idx2)
+        );
+
+        // Overshot Ring.Spread=-3.90 in a closed fist must stay bounded so fingers never scissor.
+        let ring1_dir = fr.world_rot[&HumanBone::LeftRingProximal].rotate_vec(out);
+        assert!(
+            ring1_dir.dot(thumb_side).abs() < 0.15,
+            "closed-fist ring finger must not twist sideways, got thumb_side={:.3}",
+            ring1_dir.dot(thumb_side)
+        );
+
+        // Closed-fist thumb must curl inward across the palm, not stick high up off the palm.
+        let rest_thumb_prox = Vec3::new(-0.760, -0.437, 0.482).normalize();
+        let rest_thumb_dist = Vec3::new(-0.879, -0.352, 0.320).normalize();
+        let th_prox_dir = fr.world_rot[&HumanBone::LeftThumbProximal].rotate_vec(rest_thumb_prox);
+        let th_dist_dir = fr.world_rot[&HumanBone::LeftThumbDistal].rotate_vec(rest_thumb_dist);
+
+        assert!(
+            th_prox_dir.dot(palm) < 0.70,
+            "fist thumb proximal must oppose over the index knuckle without over-lifting, got palm={:.3}",
+            th_prox_dir.dot(palm)
+        );
+        assert!(
+            th_dist_dir.dot(thumb_side) < -0.25,
+            "fist thumb tip must curl inward across the fingers, got thumb_side={:.3}",
+            th_dist_dir.dot(thumb_side)
+        );
+        assert!(
+            th_dist_dir.dot(palm).abs() < 0.45,
+            "fist thumb tip must wrap flush across the curled fingers, got palm={:.3}",
+            th_dist_dir.dot(palm)
+        );
+    }
+
+    #[test]
+    fn left_and_right_hands_are_exact_mirror_images() {
+        let base_muscles = [
+            ("Index.1 Stretched", -0.84),
+            ("Index.2 Stretched", -1.20),
+            ("Index.3 Stretched", 0.37),
+            ("Index.Spread", -0.50),
+            ("Middle.1 Stretched", 0.67),
+            ("Middle.2 Stretched", 0.74),
+            ("Middle.3 Stretched", 1.15),
+            ("Middle.Spread", -0.80),
+            ("Thumb.1 Stretched", -1.12),
+            ("Thumb.Spread", -0.66),
+            ("Thumb.2 Stretched", -0.37),
+            ("Thumb.3 Stretched", -1.40),
+        ];
+        let mut owned = Vec::new();
+        for (suffix, v) in base_muscles {
+            owned.push((format!("LeftHand.{suffix}"), v));
+            owned.push((format!("RightHand.{suffix}"), v));
+        }
+        let pairs: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let clip = hand_clip(&pairs);
+        let fr = decode_humanoid_frame(&clip, 0.0);
+
+        let bone_pairs = [
+            (HumanBone::LeftThumbProximal, HumanBone::RightThumbProximal),
+            (
+                HumanBone::LeftThumbIntermediate,
+                HumanBone::RightThumbIntermediate,
+            ),
+            (HumanBone::LeftThumbDistal, HumanBone::RightThumbDistal),
+            (HumanBone::LeftIndexProximal, HumanBone::RightIndexProximal),
+            (
+                HumanBone::LeftIndexIntermediate,
+                HumanBone::RightIndexIntermediate,
+            ),
+            (HumanBone::LeftIndexDistal, HumanBone::RightIndexDistal),
+            (
+                HumanBone::LeftMiddleProximal,
+                HumanBone::RightMiddleProximal,
+            ),
+        ];
+        for (lb, rb) in bone_pairs {
+            let ql = fr.world_rot[&lb];
+            let qr = fr.world_rot[&rb];
+            // Mirror a probe vector across X: v_L = (-0.7, -0.4, 0.5) <-> v_R = (+0.7, -0.4, 0.5).
+            let vl = ql.rotate_vec(Vec3::new(-0.7, -0.4, 0.5).normalize());
+            let vr = qr.rotate_vec(Vec3::new(0.7, -0.4, 0.5).normalize());
+            let expected_vr = Vec3::new(-vl.x, vl.y, vl.z);
+            assert!(
+                vr.distance(expected_vr) < 1e-9,
+                "mirror symmetry broken for {lb:?}/{rb:?}: left={vl:?}, right={vr:?}"
             );
         }
     }
