@@ -557,3 +557,317 @@ pub fn retarget_frames_to_vmd(frames: &[HumanoidFrame], cfg: &RetargetConfig) ->
 
     motion
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unity_anim::{AnimationCurve, Keyframe};
+
+    fn const_curve(attr: &str, value: f64) -> AnimationCurve {
+        AnimationCurve {
+            attribute: attr.to_owned(),
+            path: String::new(),
+            class_id: 95,
+            keyframes: vec![Keyframe {
+                time: 0.0,
+                value,
+                in_slope: 0.0,
+                out_slope: 0.0,
+                tangent_mode: 0,
+                weighted_mode: 0,
+                in_weight: 1.0 / 3.0,
+                out_weight: 1.0 / 3.0,
+            }],
+        }
+    }
+
+    fn hand_clip(muscles: &[(&str, f64)]) -> UnityAnimClip {
+        let mut curves = BTreeMap::from([
+            ("RootQ.w".into(), const_curve("RootQ.w", 1.0)),
+            ("LeftHandQ.z".into(), const_curve("LeftHandQ.z", 1.0)),
+            ("LeftHandQ.w".into(), const_curve("LeftHandQ.w", 0.0)),
+            ("RightHandQ.w".into(), const_curve("RightHandQ.w", 1.0)),
+        ]);
+        for &(k, v) in muscles {
+            curves.insert(k.to_owned(), const_curve(k, v));
+        }
+        UnityAnimClip {
+            name: "FkHandTest".into(),
+            source_path: "fk_hand_test.anim".into(),
+            sample_rate: 60.0,
+            start_time: 0.0,
+            stop_time: 0.0,
+            loop_time: false,
+            total_keyframes: curves.len(),
+            curves,
+        }
+    }
+
+    struct HandFkResult {
+        wrist: Vec3,
+        idx1: Vec3,
+        mid1: Vec3,
+        rng1: Vec3,
+        lit1: Vec3,
+        thumb_tip: Vec3,
+        idx_tip: Vec3,
+        mid_tip: Vec3,
+        rng_tip: Vec3,
+        lit_tip: Vec3,
+        palm_normal: Vec3,
+    }
+
+    // Real PMX A-pose left-hand bone rest coordinates (metres, MMD LH: +X left, +Y up, -Z front)
+    // relative to 左手首; right hand is its exact X-mirror.
+    fn eval_hand_fk(motion: &VmdMotion, left: bool) -> HandFkResult {
+        let sx = if left { 1.0 } else { -1.0 };
+        let prefix = if left { "左" } else { "右" };
+        let pt = |px: f64, py: f64, pz: f64| Vec3::new(sx * px, py, pz);
+
+        let rot_of = |suffix: &str| -> Quat {
+            let name = format!("{prefix}{suffix}");
+            motion
+                .bone_frames
+                .iter()
+                .find(|kf| kf.frame == 0 && kf.bone_name == name)
+                .map_or(Quat::IDENTITY, |kf| {
+                    let [qx, qy, qz, qw] = kf.rotation;
+                    Quat::new(f64::from(qx), f64::from(qy), f64::from(qz), f64::from(qw))
+                })
+        };
+
+        let eval_chain = |h0: Vec3, h1: Vec3, h2: Vec3, t2: Vec3, n0: &str, n1: &str, n2: &str| {
+            let q0 = rot_of(n0);
+            let q1 = (q0 * rot_of(n1)).normalize();
+            let q2 = (q1 * rot_of(n2)).normalize();
+            let p0 = h0;
+            let p1 = p0 + q0.rotate_vec(h1 - h0);
+            let p2 = p1 + q1.rotate_vec(h2 - h1);
+            let tip = p2 + q2.rotate_vec(t2 - h2);
+            (p0, tip)
+        };
+
+        let (_, thumb_tip) = eval_chain(
+            pt(0.01148, -0.01529, -0.02014),
+            pt(0.02150, -0.03529, -0.03244),
+            pt(0.03156, -0.05064, -0.04025),
+            pt(0.04499, -0.07006, -0.04824),
+            "親指０",
+            "親指１",
+            "親指２",
+        );
+        let (idx1, idx_tip) = eval_chain(
+            pt(0.05872, -0.04358, -0.01904),
+            pt(0.07808, -0.05820, -0.01905),
+            pt(0.09123, -0.06925, -0.01906),
+            pt(0.10769, -0.08252, -0.01905),
+            "人指１",
+            "人指２",
+            "人指３",
+        );
+        let (mid1, mid_tip) = eval_chain(
+            pt(0.06009, -0.04217, -0.00369),
+            pt(0.08048, -0.05826, -0.00369),
+            pt(0.09435, -0.06972, -0.00369),
+            pt(0.11303, -0.08522, -0.00369),
+            "中指１",
+            "中指２",
+            "中指３",
+        );
+        let (rng1, rng_tip) = eval_chain(
+            pt(0.05696, -0.04408, 0.01136),
+            pt(0.07520, -0.05922, 0.01108),
+            pt(0.08861, -0.07101, 0.01122),
+            pt(0.10483, -0.08516, 0.01136),
+            "薬指１",
+            "薬指２",
+            "薬指３",
+        );
+        let (lit1, lit_tip) = eval_chain(
+            pt(0.05125, -0.04475, 0.02444),
+            pt(0.06625, -0.05863, 0.02444),
+            pt(0.07669, -0.06698, 0.02444),
+            pt(0.08840, -0.07739, 0.02444),
+            "小指１",
+            "小指２",
+            "小指３",
+        );
+
+        // In MMD A-pose rest, palm faces downward-inward: (-sin(33.5), -cos(33.5), 0) for left.
+        let a = 33.5_f64.to_radians();
+        let palm_normal = Vec3::new(-sx * a.sin(), -a.cos(), 0.0).normalize();
+
+        HandFkResult {
+            wrist: Vec3::ZERO,
+            idx1,
+            mid1,
+            rng1,
+            lit1,
+            thumb_tip,
+            idx_tip,
+            mid_tip,
+            rng_tip,
+            lit_tip,
+            palm_normal,
+        }
+    }
+
+    fn build_open_hand_clip(spread: f64) -> UnityAnimClip {
+        let mut owned = Vec::new();
+        for side in ["LeftHand", "RightHand"] {
+            for fg in ["Index", "Middle", "Ring", "Little"] {
+                owned.push((format!("{side}.{fg}.1 Stretched"), 0.80));
+                owned.push((format!("{side}.{fg}.2 Stretched"), 0.85));
+                owned.push((format!("{side}.{fg}.3 Stretched"), 0.90));
+                owned.push((format!("{side}.{fg}.Spread"), spread));
+            }
+            owned.push((format!("{side}.Thumb.1 Stretched"), -1.15));
+            owned.push((format!("{side}.Thumb.Spread"), 0.80));
+            owned.push((format!("{side}.Thumb.2 Stretched"), 0.15));
+            owned.push((format!("{side}.Thumb.3 Stretched"), 0.90));
+        }
+        let pairs: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        hand_clip(&pairs)
+    }
+
+    #[test]
+    fn open_hand_vmd_fk_projects_thumb_outward_and_spreads_fingers_monotonically() {
+        let cfg = RetargetConfig::default();
+        let narrow = retarget_clip_to_vmd(&build_open_hand_clip(-0.80), &cfg);
+        let wide = retarget_clip_to_vmd(&build_open_hand_clip(0.80), &cfg);
+
+        for left in [true, false] {
+            let side = if left { "left" } else { "right" };
+            let fk_narrow = eval_hand_fk(&narrow, left);
+            let fk_wide = eval_hand_fk(&wide, left);
+
+            for (label, fk) in [("narrow", &fk_narrow), ("wide", &fk_wide)] {
+                let radial_out = (fk.idx1 - fk.lit1).normalize();
+                let palm_fwd = (fk.mid1 - fk.wrist).normalize();
+
+                // Open thumb MUST protrude strictly past the index knuckle toward the thumb/radial side
+                // (never tucked inward across the palm!).
+                let thumb_radial = (fk.thumb_tip - fk.idx1).dot(radial_out);
+                assert!(
+                    thumb_radial > 0.030,
+                    "{side} {label}: open thumb tucked inward (radial={:.1} mm <= 30 mm)",
+                    thumb_radial * 1000.0
+                );
+                let thumb_idx_dist = fk.thumb_tip.distance(fk.idx_tip);
+                assert!(
+                    thumb_idx_dist > 0.060,
+                    "{side} {label}: open thumb too close to index tip ({:.1} mm)",
+                    thumb_idx_dist * 1000.0
+                );
+
+                // All 4 extended fingers must point forward and stay strictly ordered without crossing.
+                for (name, knuck, tip) in [
+                    ("index", fk.idx1, fk.idx_tip),
+                    ("middle", fk.mid1, fk.mid_tip),
+                    ("ring", fk.rng1, fk.rng_tip),
+                    ("little", fk.lit1, fk.lit_tip),
+                ] {
+                    assert!(
+                        (tip - knuck).dot(palm_fwd) > 0.030,
+                        "{side} {label} {name} not extended forward"
+                    );
+                }
+                let tips = [fk.idx_tip, fk.mid_tip, fk.rng_tip, fk.lit_tip];
+                for k in 0..3 {
+                    let sep = (tips[k] - tips[k + 1]).dot(radial_out);
+                    assert!(
+                        sep > 0.008,
+                        "{side} {label}: adjacent fingers {k}/{} crossed or pinched (sep={:.1} mm)",
+                        k + 1,
+                        sep * 1000.0
+                    );
+                }
+            }
+
+            // Positive Spread (+0.80 vs -0.80) MUST widen ALL adjacent finger-tip gaps (catches sign inversions!).
+            let d_im_narrow = fk_narrow.idx_tip.distance(fk_narrow.mid_tip);
+            let d_im_wide = fk_wide.idx_tip.distance(fk_wide.mid_tip);
+            let d_mr_narrow = fk_narrow.mid_tip.distance(fk_narrow.rng_tip);
+            let d_mr_wide = fk_wide.mid_tip.distance(fk_wide.rng_tip);
+            let d_rl_narrow = fk_narrow.rng_tip.distance(fk_narrow.lit_tip);
+            let d_rl_wide = fk_wide.rng_tip.distance(fk_wide.lit_tip);
+            assert!(
+                d_im_wide > d_im_narrow + 0.005,
+                "{side}: Index-Middle spread failed to widen ({:.1} -> {:.1} mm)",
+                d_im_narrow * 1000.0,
+                d_im_wide * 1000.0
+            );
+            assert!(
+                d_mr_wide > d_mr_narrow + 0.003,
+                "{side}: Middle-Ring spread failed to widen ({:.1} -> {:.1} mm)",
+                d_mr_narrow * 1000.0,
+                d_mr_wide * 1000.0
+            );
+            assert!(
+                d_rl_wide > d_rl_narrow + 0.005,
+                "{side}: Ring-Little spread failed to widen ({:.1} -> {:.1} mm)",
+                d_rl_narrow * 1000.0,
+                d_rl_wide * 1000.0
+            );
+        }
+    }
+
+    #[test]
+    fn closed_fist_vmd_fk_curls_fingers_into_palm_and_wraps_thumb_inward() {
+        let mut owned = Vec::new();
+        for side in ["LeftHand", "RightHand"] {
+            for fg in ["Index", "Middle", "Ring", "Little"] {
+                owned.push((format!("{side}.{fg}.1 Stretched"), -0.95));
+                owned.push((format!("{side}.{fg}.2 Stretched"), -1.45));
+                owned.push((format!("{side}.{fg}.3 Stretched"), -0.40));
+                owned.push((format!("{side}.{fg}.Spread"), -0.50));
+            }
+            owned.push((format!("{side}.Thumb.1 Stretched"), -1.12));
+            owned.push((format!("{side}.Thumb.Spread"), -0.66));
+            owned.push((format!("{side}.Thumb.2 Stretched"), -0.37));
+            owned.push((format!("{side}.Thumb.3 Stretched"), -1.45));
+        }
+        let pairs: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let cfg = RetargetConfig::default();
+        let fist = retarget_clip_to_vmd(&hand_clip(&pairs), &cfg);
+        let open = retarget_clip_to_vmd(&build_open_hand_clip(0.50), &cfg);
+
+        for left in [true, false] {
+            let side = if left { "left" } else { "right" };
+            let fk_fist = eval_hand_fk(&fist, left);
+            let fk_open = eval_hand_fk(&open, left);
+            let radial_out = (fk_fist.idx1 - fk_fist.lit1).normalize();
+
+            // All 4 fingertips must curl strictly onto the palm side and pull in close to knuckles.
+            for (name, knuck, tip) in [
+                ("index", fk_fist.idx1, fk_fist.idx_tip),
+                ("middle", fk_fist.mid1, fk_fist.mid_tip),
+                ("ring", fk_fist.rng1, fk_fist.rng_tip),
+                ("little", fk_fist.lit1, fk_fist.lit_tip),
+            ] {
+                let palm_side = (tip - knuck).dot(fk_fist.palm_normal);
+                let dist = tip.distance(knuck);
+                assert!(
+                    palm_side > 0.005,
+                    "{side} fist {name} bent backward instead of curling into palm ({:.1} mm)",
+                    palm_side * 1000.0
+                );
+                assert!(
+                    dist < 0.045,
+                    "{side} fist {name} failed to curl tightly (dist={:.1} mm)",
+                    dist * 1000.0
+                );
+            }
+
+            // Closed-fist thumb tip wraps inward across the fingers (> 35 mm more inward than open hand).
+            let open_radial = (fk_open.thumb_tip - fk_open.idx1).dot(radial_out);
+            let fist_radial = (fk_fist.thumb_tip - fk_fist.idx1).dot(radial_out);
+            assert!(
+                fist_radial < open_radial - 0.035,
+                "{side} fist thumb did not wrap inward (open={:.1} mm, fist={:.1} mm)",
+                open_radial * 1000.0,
+                fist_radial * 1000.0
+            );
+        }
+    }
+}
