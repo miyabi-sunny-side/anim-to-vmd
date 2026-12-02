@@ -46,12 +46,14 @@ anim-to-vmd convert motion.zip \
   --standing-clip "Standing.anim" \
   --fps 60 \
   --legs ik \
-  --arm-rest-deg 33.5 \
-  -o dance.vmd
+  --arm-rest-deg 33.5
 ```
+
+When `-o` / `--out` is omitted, the converted `.vmd` is saved persistently as `<clip>.vmd` inside `$ANIM_TO_VMD_OUT_DIR` (or `$XDG_DATA_HOME/anim-to-vmd/motions`, defaulting to `~/.local/share/anim-to-vmd/motions`).
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `-o, --out <FILE>` | persistent motions dir | Explicit output `.vmd` path (overrides `ANIM_TO_VMD_OUT_DIR` / XDG data dir) |
 | `--clip <SUBSTR>` | largest clip | Select a specific `.anim` entry inside an archive |
 | `--standing-clip <SUBSTR>` | none | Read standing `RootT.y` from a reference pose clip in the same archive |
 | `--rest-root-y <METRES>` | `0.9648` | Explicit standing root height in metres for `センター` Y offset |

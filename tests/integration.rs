@@ -336,41 +336,44 @@ fn corrupt_vmd_header_and_bogus_counts_return_clean_errors() {
     );
 }
 
-#[test]
-fn cli_inspect_convert_and_verify_work_end_to_end_on_zip_unitypackage() {
-    let dir = TempDir::new().unwrap();
+fn build_synthetic_zip(
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let anim_yaml = build_synthetic_wave_anim();
-
-    // Build a synthetic .unitypackage (.tar.gz) inside a .zip archive
     let mut pkg_bytes = Vec::new();
     {
         let gz = GzEncoder::new(&mut pkg_bytes, Compression::default());
         let mut tar = tar::Builder::new(gz);
         let pathname = b"Assets/Synthetic/Wave.anim\n";
         let mut h1 = tar::Header::new_gnu();
-        h1.set_size(u64::try_from(pathname.len()).unwrap());
+        h1.set_size(u64::try_from(pathname.len())?);
         h1.set_cksum();
-        tar.append_data(&mut h1, "deadbeef01/pathname", &pathname[..])
-            .unwrap();
+        tar.append_data(&mut h1, "deadbeef01/pathname", &pathname[..])?;
 
         let asset = anim_yaml.as_bytes();
         let mut h2 = tar::Header::new_gnu();
-        h2.set_size(u64::try_from(asset.len()).unwrap());
+        h2.set_size(u64::try_from(asset.len())?);
         h2.set_cksum();
-        tar.append_data(&mut h2, "deadbeef01/asset", asset).unwrap();
-        tar.into_inner().unwrap().finish().unwrap();
+        tar.append_data(&mut h2, "deadbeef01/asset", asset)?;
+        tar.into_inner()?.finish()?;
     }
 
-    let zip_path = dir.path().join("synthetic_pack.zip");
+    let zip_path = dir.join("synthetic_pack.zip");
     {
-        let f = std::fs::File::create(&zip_path).unwrap();
+        let f = std::fs::File::create(&zip_path)?;
         let mut zw = zip::ZipWriter::new(f);
         let opts = zip::write::SimpleFileOptions::default();
-        zw.start_file("bundle.unitypackage", opts).unwrap();
-        zw.write_all(&pkg_bytes).unwrap();
-        zw.finish().unwrap();
+        zw.start_file("bundle.unitypackage", opts)?;
+        zw.write_all(&pkg_bytes)?;
+        zw.finish()?;
     }
+    Ok(zip_path)
+}
 
+#[test]
+fn cli_inspect_convert_and_verify_work_end_to_end_on_zip_unitypackage() {
+    let dir = TempDir::new().unwrap();
+    let zip_path = build_synthetic_zip(dir.path()).unwrap();
     let bin = env!("CARGO_BIN_EXE_anim-to-vmd");
     let vmd_out = dir.path().join("wave.vmd");
 
@@ -422,5 +425,63 @@ fn cli_inspect_convert_and_verify_work_end_to_end_on_zip_unitypackage() {
         report["passed"].as_bool(),
         Some(true),
         "CLI verify JSON must report passed=true"
+    );
+}
+
+#[test]
+fn cli_convert_defaults_to_persistent_motions_directory_when_out_omitted() {
+    let dir = TempDir::new().unwrap();
+    let zip_path = build_synthetic_zip(dir.path()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_anim-to-vmd");
+
+    let custom_dir = dir.path().join("persistent_motions");
+    let convert_env = Command::new(bin)
+        .env("ANIM_TO_VMD_OUT_DIR", &custom_dir)
+        .args([
+            "convert",
+            zip_path.to_str().unwrap(),
+            "--clip",
+            "Wave.anim",
+            "--fps",
+            "60",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        convert_env.status.success(),
+        "convert without --out (ANIM_TO_VMD_OUT_DIR) failed: {}",
+        String::from_utf8_lossy(&convert_env.stderr)
+    );
+    let expected_env_vmd = custom_dir.join("SyntheticWave.vmd");
+    assert!(
+        expected_env_vmd.is_file(),
+        "expected persistent VMD at {}",
+        expected_env_vmd.display()
+    );
+
+    let xdg_dir = dir.path().join("xdg_data");
+    let convert_xdg = Command::new(bin)
+        .env_remove("ANIM_TO_VMD_OUT_DIR")
+        .env("XDG_DATA_HOME", &xdg_dir)
+        .args([
+            "convert",
+            zip_path.to_str().unwrap(),
+            "--clip",
+            "Wave.anim",
+            "--fps",
+            "60",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        convert_xdg.status.success(),
+        "convert without --out (XDG_DATA_HOME) failed: {}",
+        String::from_utf8_lossy(&convert_xdg.stderr)
+    );
+    let expected_xdg_vmd = xdg_dir.join("anim-to-vmd/motions/SyntheticWave.vmd");
+    assert!(
+        expected_xdg_vmd.is_file(),
+        "expected XDG persistent VMD at {}",
+        expected_xdg_vmd.display()
     );
 }
